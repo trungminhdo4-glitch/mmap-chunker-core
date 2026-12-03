@@ -54,7 +54,11 @@ consumer.
 - Multi-byte delimiter support (e.g., `b"\r\n"` for CRLF, `b"\r\n\r\n"` for HTTP-style) — Rust and C ABI
 - Source-selectable range planning (`mmap` / `windowed` / `pread`) with
   byte-identical ranges across backends — Rust, C ABI v1.6, Python
-  `plan_file_ranges`, and both CLI partition commands
+  `plan_file_ranges`, and CLI `partition`, `partition-files`, and `tail`
+- Bounded reverse tail planning (`mmap-chunker tail FILE --records K --max-bytes B`,
+  `plan_tail_ranges`, `MmapChunker::scan_tail_records`) — locates the last complete
+  delimiter-aligned records from EOF in `O(tail_window)` reads without full-file scans
+  or torn records
 - Zero-copy `CChunkView` — chunk pointers reference the mapped file directly
 - `MADV_SEQUENTIAL` hint for sequential scan throughput
 - Panic containment at all FFI boundaries

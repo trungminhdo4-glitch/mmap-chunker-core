@@ -17,11 +17,12 @@ pub use pin::{
     FileIdentity, PinMismatch, PinMismatchKind, PinnedFile, PIN_ALL, PIN_IDENTITY, PIN_MTIME,
     PIN_SIZE,
 };
+pub use scanner::find_tail_record_boundaries;
 pub use scanner::ChunkCursor;
 pub use scanner::PatternChunkCursor;
 pub use source::{
-    MmapSource, PlannerOptions, PreadSource, SourceMode, WindowedMmapSource,
-    DEFAULT_SCAN_BUFFER_BYTES, DEFAULT_WINDOW_BYTES, MIN_WINDOW_BYTES,
+    plan_tail_boundaries, plan_tail_ranges, MmapSource, PlannerOptions, PreadSource, SourceMode,
+    WindowedMmapSource, DEFAULT_SCAN_BUFFER_BYTES, DEFAULT_WINDOW_BYTES, MIN_WINDOW_BYTES,
 };
 
 use std::io;
@@ -298,6 +299,38 @@ impl MmapChunker {
         let partitions =
             scanner::find_partition_boundaries_pattern(data, num_partitions, delimiter);
         self.plan = ChunkPlan::from_ranges(partitions);
+        self.plan.len()
+    }
+
+    /// Plan record-aligned ranges from the tail (EOF) of the mapped file,
+    /// bounded by `max_records` and/or `max_bytes`.
+    ///
+    /// Selected complete records are stored in chronological order for
+    /// zero-copy access via [`get_chunk`](Self::get_chunk). Replaces any
+    /// previous layout and returns the number of selected tail records.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `delimiter` is empty.
+    ///
+    /// Pinned handles revalidate first (see [`scan_delimited`](Self::scan_delimited)).
+    pub fn scan_tail_records(
+        &mut self,
+        max_records: Option<usize>,
+        max_bytes: Option<usize>,
+        delimiter: &[u8],
+    ) -> usize {
+        assert!(!delimiter.is_empty(), "delimiter must not be empty");
+        if !self.check_pinned() {
+            return 0;
+        }
+        let data = self.mmap.as_bytes();
+        if data.is_empty() || max_records == Some(0) || max_bytes == Some(0) {
+            self.plan = ChunkPlan::empty();
+            return 0;
+        }
+        let ranges = scanner::find_tail_record_boundaries(data, max_records, max_bytes, delimiter);
+        self.plan = ChunkPlan::from_ranges(ranges);
         self.plan.len()
     }
 
