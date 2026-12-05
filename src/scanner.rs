@@ -1065,6 +1065,134 @@ pub(crate) fn find_pattern_in_slice(haystack: &[u8], pattern: &[u8]) -> Option<u
     None
 }
 
+/// Search `haystack` from right to left for the last occurrence of `pattern`.
+///
+/// Uses reverse first-byte scanning (`rposition`) followed by [`starts_with`]
+/// verification. Overlap-safe, zero-dependency, no `unsafe`.
+pub(crate) fn rfind_pattern_in_slice(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
+    let plen = pattern.len();
+    if plen == 0 || haystack.len() < plen {
+        return None;
+    }
+    if plen == 1 {
+        let target = pattern[0];
+        return haystack.iter().rposition(|&b| b == target);
+    }
+
+    let first_byte = pattern[0];
+    let mut search_end = haystack.len() - plen;
+    loop {
+        let pos = haystack[..=search_end]
+            .iter()
+            .rposition(|&b| b == first_byte)?;
+        if haystack[pos..].starts_with(pattern) {
+            return Some(pos);
+        }
+        if pos == 0 {
+            return None;
+        }
+        search_end = pos - 1;
+    }
+}
+
+/// Plan record-aligned `(start, end)` ranges from the tail (EOF) of `data`,
+/// bounded by `max_records` and/or `max_bytes`.
+///
+/// Scans backwards from `data.len()` without reading earlier bytes once either
+/// bound is reached, then returns the selected complete records in
+/// chronological (ascending offset) order.
+///
+/// - If `data` ends with `delimiter`, that trailing delimiter belongs to the
+///   final record (mirroring forward record framing). If `data` does not end
+///   with `delimiter`, the trailing bytes after the last delimiter form the
+///   final unterminated record.
+/// - Every returned range is non-empty, contiguous with its neighbors, and the
+///   final returned range ends at `data.len()` (when non-empty).
+/// - When `max_bytes` is `Some(budget)`, cumulative returned bytes never exceed
+///   `budget`; if the final record alone exceeds `budget`, an empty `Vec` is
+///   returned rather than a torn record.
+///
+/// # Panics
+///
+/// Panics if `delimiter` is empty.
+pub fn find_tail_record_boundaries(
+    data: &[u8],
+    max_records: Option<usize>,
+    max_bytes: Option<usize>,
+    delimiter: &[u8],
+) -> Vec<(usize, usize)> {
+    assert!(!delimiter.is_empty(), "delimiter must not be empty");
+    let file_len = data.len();
+    if file_len == 0 || max_records == Some(0) || max_bytes == Some(0) {
+        return Vec::new();
+    }
+
+    let dlen = delimiter.len();
+    let mut rev_ranges = Vec::new();
+    let mut record_end = file_len;
+    let mut used_bytes = 0usize;
+
+    while record_end > 0 {
+        if let Some(limit_records) = max_records {
+            if rev_ranges.len() >= limit_records {
+                break;
+            }
+        }
+
+        let remaining_bytes = match max_bytes {
+            Some(limit_bytes) => {
+                let rem = limit_bytes.saturating_sub(used_bytes);
+                if rem == 0 {
+                    break;
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+
+        let min_start = remaining_bytes
+            .map(|rem| record_end.saturating_sub(rem))
+            .unwrap_or(0);
+        let search_limit =
+            if record_end >= dlen && data[record_end - dlen..record_end] == *delimiter {
+                record_end - dlen
+            } else {
+                record_end
+            };
+
+        if search_limit < min_start {
+            break;
+        }
+
+        let floor = min_start.saturating_sub(dlen);
+        let rec_start = if search_limit >= floor.saturating_add(dlen) {
+            match rfind_pattern_in_slice(&data[floor..search_limit], delimiter) {
+                Some(rel_pos) => floor + rel_pos + dlen,
+                None if min_start == 0 => 0,
+                None => break,
+            }
+        } else if min_start == 0 {
+            0
+        } else {
+            break;
+        };
+
+        let rec_len = record_end - rec_start;
+        if let Some(rem) = remaining_bytes {
+            if rec_len > rem {
+                break;
+            }
+        }
+
+        rev_ranges.push((rec_start, record_end));
+        used_bytes = used_bytes.saturating_add(rec_len);
+        record_end = rec_start;
+    }
+
+    rev_ranges.reverse();
+    rev_ranges
+}
+
 /// Find chunk boundaries in `data` using a multi-byte `delimiter`.
 ///
 /// Same semantics as [`find_chunk_boundaries`] but the delimiter can be

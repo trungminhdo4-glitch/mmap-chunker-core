@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mmap_chunker_core::source::{
-    plan_partition_ranges, ByteSource, PlannerOptions, PreadSource, SourceMode, WindowedMmapSource,
-    MIN_WINDOW_BYTES,
+    plan_partition_ranges, plan_tail_ranges, ByteSource, PlannerOptions, PreadSource, SourceMode,
+    WindowedMmapSource, MIN_WINDOW_BYTES,
 };
 use mmap_chunker_core::MmapChunker;
 
@@ -16,6 +16,7 @@ mmap-chunker - record-aligned byte-range planning for immutable local files
 Usage:
   mmap-chunker partition FILE --parts N [--delimiter-byte B | --delimiter-hex HEX] [--source MODE] [--window BYTES] [--worker K]
   mmap-chunker partition-files --parts N [--delimiter-byte B | --delimiter-hex HEX] [--source MODE] [--window BYTES] FILE...
+  mmap-chunker tail FILE [--records K] [--max-bytes BYTES] [--delimiter-byte B | --delimiter-hex HEX] [--source MODE] [--window BYTES] [--summary]
   mmap-chunker --help
   mmap-chunker --version
 
@@ -23,6 +24,7 @@ Commands:
   partition    Emit record-aligned byte ranges for FILE using one raw delimiter byte.
   partition-files
                 Emit record-aligned worker/source ranges for an ordered logical dataset.
+  tail          Emit record-aligned tail byte ranges from EOF bounded by record count and/or byte budget.
 
 Options:
   --parts N     Request N record-aligned partitions.
@@ -48,10 +50,18 @@ Options:
   --worker K    Emit only zero-based worker K's actual partition. K must be
                 less than --parts. If record-aligned boundaries collapse and
                 no actual partition K exists, the command succeeds silently.
+  --records K   Maximum number of complete tail records to emit (`tail` only).
+                At least one of `--records` or `--max-bytes` is required.
+  --max-bytes BYTES
+                Maximum cumulative byte budget for complete tail records from
+                EOF (`tail` only; never emits a torn record).
+  --summary     Emit one contiguous tail window row (`tail` only):
+                0<TAB>start<TAB>end_exclusive<TAB>length<TAB>records.
 
 Output:
   partition:       index<TAB>start<TAB>end_exclusive<TAB>length
   partition-files: worker<TAB>source<TAB>start<TAB>end_exclusive<TAB>length
+  tail:            index<TAB>start<TAB>end_exclusive<TAB>length (or 1 summary row with --summary)
 
 The delimiter is raw byte framing only; no CSV/JSON quoting semantics.
 `partition` and `partition-files` accept either `--delimiter-byte` for one
@@ -92,6 +102,7 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         }
         [command, rest @ ..] if command == "partition" => run_partition(rest),
         [command, rest @ ..] if command == "partition-files" => run_partition_files(rest),
+        [command, rest @ ..] if command == "tail" => run_tail(rest),
         [] => Err("missing command".to_owned()),
         [command, ..] => Err(format!("unknown command `{}`", command.to_string_lossy())),
     }
@@ -216,6 +227,159 @@ fn run_partition(arguments: &[OsString]) -> Result<(), String> {
             emit_partitions_sourced(file, parts, &delimiter, worker, &options)
         }
     }
+}
+
+fn parse_positive_usize(value: &OsStr, flag: &str) -> Result<usize, String> {
+    let parsed = value
+        .to_str()
+        .ok_or_else(|| format!("`{flag}` must be a positive integer"))?
+        .parse::<usize>()
+        .map_err(|_| format!("invalid value for `{flag}`: `{}`", value.to_string_lossy()))?;
+    if parsed == 0 {
+        return Err(format!("`{flag}` must be greater than zero"));
+    }
+    Ok(parsed)
+}
+
+fn run_tail(arguments: &[OsString]) -> Result<(), String> {
+    if arguments.len() == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
+        print!("{HELP}");
+        return Ok(());
+    }
+
+    let mut file = None;
+    let mut max_records = None;
+    let mut max_bytes = None;
+    let mut delimiter = vec![0x0A];
+    let mut delimiter_seen = false;
+    let mut source = SourceMode::Mmap;
+    let mut source_seen = false;
+    let mut window = None;
+    let mut summary = false;
+    let mut index = 0;
+
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        if argument == "--records" {
+            if max_records.is_some() {
+                return Err("duplicate option `--records`".to_owned());
+            }
+            index += 1;
+            let value = arguments
+                .get(index)
+                .ok_or_else(|| "missing value for `--records`".to_owned())?;
+            max_records = Some(parse_positive_usize(value, "--records")?);
+        } else if argument == "--max-bytes" {
+            if max_bytes.is_some() {
+                return Err("duplicate option `--max-bytes`".to_owned());
+            }
+            index += 1;
+            let value = arguments
+                .get(index)
+                .ok_or_else(|| "missing value for `--max-bytes`".to_owned())?;
+            max_bytes = Some(parse_positive_usize(value, "--max-bytes")?);
+        } else if argument == "--summary" {
+            if summary {
+                return Err("duplicate option `--summary`".to_owned());
+            }
+            summary = true;
+        } else if argument == "--delimiter-byte" {
+            if delimiter_seen {
+                return Err(
+                    "duplicate delimiter option (`--delimiter-byte` / `--delimiter-hex`)"
+                        .to_owned(),
+                );
+            }
+            delimiter_seen = true;
+            index += 1;
+            let value = arguments
+                .get(index)
+                .ok_or_else(|| "missing value for `--delimiter-byte`".to_owned())?;
+            delimiter = vec![parse_delimiter_byte(value)?];
+        } else if argument == "--delimiter-hex" {
+            if delimiter_seen {
+                return Err(
+                    "duplicate delimiter option (`--delimiter-byte` / `--delimiter-hex`)"
+                        .to_owned(),
+                );
+            }
+            delimiter_seen = true;
+            index += 1;
+            let value = arguments
+                .get(index)
+                .ok_or_else(|| "missing value for `--delimiter-hex`".to_owned())?;
+            delimiter = parse_delimiter_hex(value)?;
+        } else if argument == "--source" {
+            if source_seen {
+                return Err("duplicate option `--source`".to_owned());
+            }
+            source_seen = true;
+            index += 1;
+            let value = arguments
+                .get(index)
+                .ok_or_else(|| "missing value for `--source`".to_owned())?;
+            source = parse_source(value)?;
+        } else if argument == "--window" {
+            if window.is_some() {
+                return Err("duplicate option `--window`".to_owned());
+            }
+            index += 1;
+            let value = arguments
+                .get(index)
+                .ok_or_else(|| "missing value for `--window`".to_owned())?;
+            window = Some(parse_window(value)?);
+        } else if argument.as_os_str().to_string_lossy().starts_with('-') {
+            return Err(format!(
+                "unexpected option `{}`",
+                argument.to_string_lossy()
+            ));
+        } else if file.replace(PathBuf::from(argument)).is_some() {
+            return Err(format!(
+                "unexpected argument `{}`",
+                argument.to_string_lossy()
+            ));
+        }
+        index += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing FILE".to_owned())?;
+    if max_records.is_none() && max_bytes.is_none() {
+        return Err("`tail` requires `--records` and/or `--max-bytes`".to_owned());
+    }
+    let options = match window {
+        Some(window_bytes) => {
+            if source != SourceMode::Windowed {
+                return Err("`--window` requires `--source windowed`".to_owned());
+            }
+            PlannerOptions::new(SourceMode::Windowed).with_window_bytes(window_bytes)
+        }
+        None => PlannerOptions::new(source),
+    };
+
+    let ranges = unsafe { plan_tail_ranges(&file, max_records, max_bytes, &delimiter, &options) }
+        .map_err(|error| format!("failed to plan {}: {error}", file.display()))?;
+
+    let stdout = io::stdout();
+    let mut output = io::BufWriter::new(stdout.lock());
+    if summary {
+        if let (Some(&(start, _)), Some(&(_, end))) = (ranges.first(), ranges.last()) {
+            writeln!(
+                output,
+                "0\t{start}\t{end}\t{}\t{}",
+                end - start,
+                ranges.len()
+            )
+            .map_err(|error| format!("failed to write output: {error}"))?;
+        }
+    } else {
+        for (idx, &(start, end)) in ranges.iter().enumerate() {
+            writeln!(output, "{idx}\t{start}\t{end}\t{}", end - start)
+                .map_err(|error| format!("failed to write output: {error}"))?;
+        }
+    }
+    output
+        .flush()
+        .map_err(|error| format!("failed to write output: {error}"))
 }
 
 fn run_partition_files(arguments: &[OsString]) -> Result<(), String> {

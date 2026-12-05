@@ -556,6 +556,234 @@ pub unsafe fn plan_partition_ranges(
     }
 }
 
+/// Read exact slice `[offset .. offset + out.len())` from `source`, tolerating
+/// short reads until `out` is full or EOF is reached.
+fn read_full_at(source: &dyn ByteSource, offset: usize, out: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let read = source.read_at(offset + filled, &mut out[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(filled)
+}
+
+/// Find the rightmost occurrence of `delimiter` in `source[floor..limit]`
+/// using adaptive reverse probes bounded by `buffer.len()`.
+pub(crate) fn rfind_pattern_within(
+    source: &dyn ByteSource,
+    floor: usize,
+    limit: usize,
+    delimiter: &[u8],
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
+    let dlen = delimiter.len();
+    debug_assert!(dlen > 0);
+    debug_assert!(buffer.len() >= dlen);
+    if buffer.is_empty() || dlen == 0 || limit < floor.saturating_add(dlen) {
+        return Ok(None);
+    }
+
+    let max_probe = buffer.len();
+    let mut probe_len = dlen.max(ADAPTIVE_INITIAL_PROBE_BYTES).min(max_probe);
+    let mut window_end = limit;
+
+    while window_end >= floor.saturating_add(dlen) {
+        let avail = window_end - floor;
+        let want = probe_len.min(avail);
+        let window_start = window_end - want;
+
+        let filled = read_full_at(source, window_start, &mut buffer[..want])?;
+        if filled < dlen {
+            return Ok(None);
+        }
+
+        if let Some(rel_pos) = scanner::rfind_pattern_in_slice(&buffer[..filled], delimiter) {
+            return Ok(Some(window_start + rel_pos));
+        }
+
+        if window_start == floor {
+            return Ok(None);
+        }
+
+        let overlap = dlen.saturating_sub(1);
+        let retreat = filled.saturating_sub(overlap).max(1);
+        window_end = window_end.saturating_sub(retreat);
+
+        if probe_len < max_probe {
+            probe_len = probe_len.saturating_mul(2).min(max_probe);
+        }
+    }
+
+    Ok(None)
+}
+
+/// Plan record-aligned tail ranges from any [`ByteSource`] with exact parity
+/// to [`scanner::find_tail_record_boundaries`].
+///
+/// Buffered backends (`WindowedMmapSource`, `PreadSource`) scan backwards from
+/// `source.len()` using adaptive probes and stop as soon as `max_records` or
+/// `max_bytes` is satisfied, keeping total bytes read `O(tail_window)`.
+///
+/// # Panics
+///
+/// Panics if `delimiter` is empty.
+pub fn plan_tail_boundaries(
+    source: &dyn ByteSource,
+    max_records: Option<usize>,
+    max_bytes: Option<usize>,
+    delimiter: &[u8],
+    scan_buffer_bytes: usize,
+) -> io::Result<Vec<(usize, usize)>> {
+    assert!(!delimiter.is_empty(), "delimiter must not be empty");
+
+    if let Some(data) = source.as_slice() {
+        return Ok(scanner::find_tail_record_boundaries(
+            data,
+            max_records,
+            max_bytes,
+            delimiter,
+        ));
+    }
+
+    let file_len = source.len();
+    if file_len == 0 || max_records == Some(0) || max_bytes == Some(0) {
+        return Ok(Vec::new());
+    }
+
+    let dlen = delimiter.len();
+    let buffer_len = scan_buffer_bytes.max(dlen).max(1);
+    if buffer_len > isize::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("scan buffer size {buffer_len} bytes exceeds the addressable limit"),
+        ));
+    }
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(buffer_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("failed to allocate {buffer_len}-byte scan buffer"),
+        )
+    })?;
+    buffer.resize(buffer_len, 0);
+
+    let mut rev_ranges = Vec::new();
+    let mut record_end = file_len;
+    let mut used_bytes = 0usize;
+
+    while record_end > 0 {
+        if let Some(limit_records) = max_records {
+            if rev_ranges.len() >= limit_records {
+                break;
+            }
+        }
+
+        let remaining_bytes = match max_bytes {
+            Some(limit_bytes) => {
+                let rem = limit_bytes.saturating_sub(used_bytes);
+                if rem == 0 {
+                    break;
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+
+        let min_start = remaining_bytes
+            .map(|rem| record_end.saturating_sub(rem))
+            .unwrap_or(0);
+
+        let ends_with_delim = if record_end == file_len {
+            if record_end >= dlen {
+                let filled = read_full_at(source, record_end - dlen, &mut buffer[..dlen])?;
+                filled == dlen && buffer[..dlen] == *delimiter
+            } else {
+                false
+            }
+        } else {
+            // Every non-EOF record_end was placed immediately after a matched delimiter.
+            true
+        };
+
+        let search_limit = if ends_with_delim {
+            record_end - dlen
+        } else {
+            record_end
+        };
+
+        if search_limit < min_start {
+            break;
+        }
+
+        let floor = min_start.saturating_sub(dlen);
+        let rec_start = if search_limit >= floor.saturating_add(dlen) {
+            match rfind_pattern_within(source, floor, search_limit, delimiter, &mut buffer)? {
+                Some(pos) => pos + dlen,
+                None if min_start == 0 => 0,
+                None => break,
+            }
+        } else if min_start == 0 {
+            0
+        } else {
+            break;
+        };
+
+        let rec_len = record_end - rec_start;
+        if let Some(rem) = remaining_bytes {
+            if rec_len > rem {
+                break;
+            }
+        }
+
+        rev_ranges.push((rec_start, record_end));
+        used_bytes = used_bytes.saturating_add(rec_len);
+        record_end = rec_start;
+    }
+
+    rev_ranges.reverse();
+    Ok(rev_ranges)
+}
+
+/// Plan record-aligned tail ranges for `path` using the selected [`ByteSource`]
+/// backend (`Mmap`, `Windowed`, or `Pread`).
+///
+/// # Safety
+///
+/// Same immutable-input contract as [`plan_partition_ranges`] for mmap-backed
+/// modes; `SourceMode::Pread` performs positional OS reads without mapping.
+pub unsafe fn plan_tail_ranges(
+    path: impl AsRef<Path>,
+    max_records: Option<usize>,
+    max_bytes: Option<usize>,
+    delimiter: &[u8],
+    options: &PlannerOptions,
+) -> io::Result<Vec<(usize, usize)>> {
+    assert!(!delimiter.is_empty(), "delimiter must not be empty");
+
+    if max_records == Some(0) || max_bytes == Some(0) {
+        return Ok(Vec::new());
+    }
+
+    let buffer = options.scan_buffer_bytes.max(1);
+    match options.mode {
+        SourceMode::Mmap => {
+            let source = unsafe { MmapSource::open_path(path)? };
+            plan_tail_boundaries(&source, max_records, max_bytes, delimiter, buffer)
+        }
+        SourceMode::Windowed => {
+            let source = unsafe { WindowedMmapSource::open_path(path, options.window_bytes)? };
+            plan_tail_boundaries(&source, max_records, max_bytes, delimiter, buffer)
+        }
+        SourceMode::Pread => {
+            let source = PreadSource::open_path(path)?;
+            plan_tail_boundaries(&source, max_records, max_bytes, delimiter, buffer)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
