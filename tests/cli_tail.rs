@@ -151,7 +151,16 @@ fn tail_boundaries_match_forward_oracle_across_edge_cases() {
     ];
 
     let record_caps = [None, Some(0), Some(1), Some(2), Some(3), Some(10)];
-    let byte_caps = [None, Some(0), Some(1), Some(2), Some(5), Some(8), Some(12), Some(100)];
+    let byte_caps = [
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(5),
+        Some(8),
+        Some(12),
+        Some(100),
+    ];
 
     for &(data, delim) in corpora {
         for &mr in &record_caps {
@@ -275,15 +284,16 @@ fn cli_tail_emits_records_and_summary_and_rejects_bad_flags() {
         "--summary",
     ]);
     assert!(summary.status.success());
-    assert_eq!(String::from_utf8_lossy(&summary.stdout), "0\t20\t40\t20\t2\n");
+    assert_eq!(
+        String::from_utf8_lossy(&summary.stdout),
+        "0\t20\t40\t20\t2\n"
+    );
 
     // Missing both --records and --max-bytes must fail closed.
     let missing = run_cli(&["tail", p]);
     assert!(!missing.status.success());
-    assert!(
-        String::from_utf8_lossy(&missing.stderr)
-            .contains("requires `--records` and/or `--max-bytes`")
-    );
+    assert!(String::from_utf8_lossy(&missing.stderr)
+        .contains("requires `--records` and/or `--max-bytes`"));
 
     // Zero record limit must fail closed.
     let zero = run_cli(&["tail", p, "--records", "0"]);
