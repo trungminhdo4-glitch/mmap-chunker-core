@@ -570,14 +570,34 @@ fn read_full_at(source: &dyn ByteSource, offset: usize, out: &mut [u8]) -> io::R
     Ok(filled)
 }
 
+/// The bytes currently held in the reverse-scan buffer: `buffer[..len]` is a
+/// verbatim copy of `source[start..start + len]`.
+///
+/// Consecutive tail records usually live in the same probe window, so
+/// [`rfind_pattern_within`] searches this window before issuing new reads.
+/// Without it every record re-reads a full initial probe, and tailing `k`
+/// short records costs `k * ADAPTIVE_INITIAL_PROBE_BYTES` instead of one probe.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProbeCache {
+    start: usize,
+    len: usize,
+}
+
 /// Find the rightmost occurrence of `delimiter` in `source[floor..limit]`
 /// using adaptive reverse probes bounded by `buffer.len()`.
+///
+/// `cache` describes what `buffer` already holds. Bytes of `[floor, limit)`
+/// that are in the cache are searched without I/O; reads resume just below the
+/// cached window (overlapping by `delimiter.len() - 1` bytes so a delimiter
+/// straddling the cache start is still found). On return `cache` describes the
+/// last window read into `buffer`.
 pub(crate) fn rfind_pattern_within(
     source: &dyn ByteSource,
     floor: usize,
     limit: usize,
     delimiter: &[u8],
     buffer: &mut [u8],
+    cache: &mut ProbeCache,
 ) -> io::Result<Option<usize>> {
     let dlen = delimiter.len();
     debug_assert!(dlen > 0);
@@ -586,9 +606,28 @@ pub(crate) fn rfind_pattern_within(
         return Ok(None);
     }
 
+    let mut window_end = limit;
+
+    let cache_end = cache.start.saturating_add(cache.len);
+    if cache.len > 0 && (cache.start..=cache_end).contains(&limit) {
+        let lo = floor.max(cache.start);
+        if limit >= lo.saturating_add(dlen) {
+            let slice = &buffer[lo - cache.start..limit - cache.start];
+            if let Some(rel_pos) = scanner::rfind_pattern_in_slice(slice, delimiter) {
+                return Ok(Some(lo + rel_pos));
+            }
+        }
+        if lo == floor {
+            // All of [floor, limit) was cached and holds no delimiter.
+            return Ok(None);
+        }
+        // [cache.start, limit) holds no delimiter; a match can only begin
+        // below cache.start and may end at most dlen - 1 bytes past it.
+        window_end = limit.min(cache.start.saturating_add(dlen - 1));
+    }
+
     let max_probe = buffer.len();
     let mut probe_len = dlen.max(ADAPTIVE_INITIAL_PROBE_BYTES).min(max_probe);
-    let mut window_end = limit;
 
     while window_end >= floor.saturating_add(dlen) {
         let avail = window_end - floor;
@@ -596,6 +635,10 @@ pub(crate) fn rfind_pattern_within(
         let window_start = window_end - want;
 
         let filled = read_full_at(source, window_start, &mut buffer[..want])?;
+        *cache = ProbeCache {
+            start: window_start,
+            len: filled,
+        };
         if filled < dlen {
             return Ok(None);
         }
@@ -673,6 +716,7 @@ pub fn plan_tail_boundaries(
     let mut rev_ranges = Vec::new();
     let mut record_end = file_len;
     let mut used_bytes = 0usize;
+    let mut cache = ProbeCache::default();
 
     while record_end > 0 {
         if let Some(limit_records) = max_records {
@@ -699,6 +743,10 @@ pub fn plan_tail_boundaries(
         let ends_with_delim = if record_end == file_len {
             if record_end >= dlen {
                 let filled = read_full_at(source, record_end - dlen, &mut buffer[..dlen])?;
+                cache = ProbeCache {
+                    start: record_end - dlen,
+                    len: filled,
+                };
                 filled == dlen && buffer[..dlen] == *delimiter
             } else {
                 false
@@ -720,7 +768,14 @@ pub fn plan_tail_boundaries(
 
         let floor = min_start.saturating_sub(dlen);
         let rec_start = if search_limit >= floor.saturating_add(dlen) {
-            match rfind_pattern_within(source, floor, search_limit, delimiter, &mut buffer)? {
+            match rfind_pattern_within(
+                source,
+                floor,
+                search_limit,
+                delimiter,
+                &mut buffer,
+                &mut cache,
+            )? {
                 Some(pos) => pos + dlen,
                 None if min_start == 0 => 0,
                 None => break,

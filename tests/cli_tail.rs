@@ -301,3 +301,52 @@ fn cli_tail_emits_records_and_summary_and_rejects_bad_flags() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+fn lcg_records(seed: u32, delim: &[u8]) -> Vec<u8> {
+    let mut state = seed;
+    let mut data = Vec::new();
+    for _ in 0..300 {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let len = [0usize, 1, 2, 5, 30, 200][(state >> 16) as usize % 6];
+        for _ in 0..len {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            data.push(b"ab x|\r"[(state >> 16) as usize % 6]);
+        }
+        data.extend_from_slice(delim);
+    }
+    data
+}
+
+fn assert_buffered_tail_parity(data: &[u8], delim: &[u8]) {
+    let caps = [
+        (Some(50), None),
+        (None, Some(700)),
+        (Some(400), Some(5000)),
+    ];
+    for scan_buffer in [1usize, 3, 7, 64, 4096] {
+        for max_read in [1usize, 5, 4096] {
+            for (mr, mb) in caps {
+                let expected = find_tail_record_boundaries(data, mr, mb, delim);
+                let source = DribbleCountingSource::new(data, max_read);
+                let plan = plan_tail_boundaries(&source, mr, mb, delim, scan_buffer);
+                assert_eq!(
+                    plan.unwrap(), expected,
+                    "len={} delim={delim:?} buf={scan_buffer} read={max_read}",
+                    data.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tail_probe_cache_finds_delimiters_straddling_window_edges() {
+    // Tiny scan buffers make many multi-byte delimiters straddle the start of
+    // the cached probe window; the buffered planner must match the scanner.
+    let delims: [&[u8]; 4] = [b"\r\n", b"||", b"aba", b"\x00\x01\x02\x03"];
+    for delim in delims {
+        let data = lcg_records(0x2545_f491, delim);
+        assert_buffered_tail_parity(&data, delim);
+        assert_buffered_tail_parity(&data[..data.len() - 1], delim);
+    }
+}
