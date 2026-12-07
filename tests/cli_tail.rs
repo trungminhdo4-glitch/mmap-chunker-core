@@ -318,11 +318,7 @@ fn lcg_records(seed: u32, delim: &[u8]) -> Vec<u8> {
 }
 
 fn assert_buffered_tail_parity(data: &[u8], delim: &[u8]) {
-    let caps = [
-        (Some(50), None),
-        (None, Some(700)),
-        (Some(400), Some(5000)),
-    ];
+    let caps = [(Some(50), None), (None, Some(700)), (Some(400), Some(5000))];
     for scan_buffer in [1usize, 3, 7, 64, 4096] {
         for max_read in [1usize, 5, 4096] {
             for (mr, mb) in caps {
@@ -330,7 +326,8 @@ fn assert_buffered_tail_parity(data: &[u8], delim: &[u8]) {
                 let source = DribbleCountingSource::new(data, max_read);
                 let plan = plan_tail_boundaries(&source, mr, mb, delim, scan_buffer);
                 assert_eq!(
-                    plan.unwrap(), expected,
+                    plan.unwrap(),
+                    expected,
                     "len={} delim={delim:?} buf={scan_buffer} read={max_read}",
                     data.len()
                 );
