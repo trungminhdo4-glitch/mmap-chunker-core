@@ -4,6 +4,8 @@
 - **Binary**: `mmap-chunker 0.4.0` (`--release`) | **Python**: `3.12.10` | **Node**: `v24.20.0`
 - **Methodology**: Synthetic deterministic agent-ledger JSONL generated in a temporary directory (cleaned up after run); 3 timed runs after 1 warmup run per engine; median latency, logical-file throughput, OS Peak RSS (`PeakWorkingSetSize`), and OS `ReadTransferCount` (note: `mmap` faults pages via VM rather than `ReadFile`, so its `ReadTransferCount` is ~0 KiB while `pread` reports exact syscall bytes read).
 
+> **Korrektur (2026-12-07, Nachmessung):** Siehe `BENCHMARK_VERIFY_2026-12-07.md`. Die Spalte „OS Read (KiB)“ zeigt *angeforderte* Bytes (`ReadTransferCount`), keine physische Platten-I/O; bei warmem Cache lesen alle Engines physisch ≈ 0 B. Alle ms-Werte sind Ende-zu-Ende-Prozesszeiten inkl. Laufzeitstart (native EXE ≈ 18–20 ms, Python ≈ 43 ms, Node ≈ 62–72 ms in der Nachmessung) — die 6,89 ms sind im Wesentlichen Prozessstart. „Eff. Scan Rate“ ist Dateigröße / Laufzeit und keine Scanrate (der Tail liest nur ~20 KiB). Abgeleitete Aussagen wie „5.126× weniger I/O“ und „7,1× schneller als Node-pread“ gelten nur als „weniger angeforderte Bytes“ bzw. „schneller pro Prozessaufruf, dominiert von Node-Startzeit“. Nur 3 Läufe, 1 Aufwärmlauf.
+
 ## Dataset: 20 MiB Synthetic Agent-Ledger JSONL (20,971,834 bytes, 53,127 records)
 
 ### Workload A — Full Record-Aligned Partitioning (`--parts 8`)

@@ -466,7 +466,11 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"1 warmup run per engine; median latency, logical-file throughput, OS Peak RSS "
         f"(`PeakWorkingSetSize`), and OS `ReadTransferCount` (note: `mmap` faults pages "
         f"via VM rather than `ReadFile`, so its `ReadTransferCount` is ~0 KiB while "
-        f"`pread` reports exact syscall bytes read)."
+        f"`pread` reports the bytes it requested). ReadTransferCount counts bytes requested "
+        f"from the OS, served from the page cache or disk alike; it is NOT physical disk I/O. "
+        f"All wall times are whole-process times including runtime startup "
+        f"(see scripts/bench_jsonl_verify.py and BENCHMARK_VERIFY_2026-12-07.md for "
+        f"startup floors, physical disk bytes and cold/warm cache)."
     )
     lines.append("")
 
@@ -481,7 +485,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         )
         lines.append("")
         lines.append(
-            "| Engine | Median (ms) | Min (ms) | Throughput (MiB/s) | Peak RSS (MiB) | OS Read (KiB) | Parity |"
+            "| Engine | Median (ms) | Min (ms) | Throughput (MiB/s) | Peak RSS (MiB) | Requested via ReadFile (KiB) | Parity |"
         )
         lines.append("|---|---:|---:|---:|---:|---:|---|")
         for row in ds["partition"]:
@@ -505,7 +509,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         )
         lines.append("")
         lines.append(
-            "| Engine | Median (ms) | Min (ms) | Eff. Scan Rate (MiB/s) | Peak RSS (MiB) | OS Read (KiB) | Parity |"
+            "| Engine | Median (ms) | Min (ms) | File size / median (MiB/s, not a scan rate) | Peak RSS (MiB) | Requested via ReadFile (KiB) | Parity |"
         )
         lines.append("|---|---:|---:|---:|---:|---:|---|")
         for row in ds["tail"]:
@@ -527,7 +531,7 @@ def main() -> int:
     parser.add_argument("--parts", type=int, default=8)
     parser.add_argument("--tail-records", type=int, default=50)
     parser.add_argument("--tail-max-bytes", type=int, default=65536)
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--markdown-out", type=Path, default=None)
     args = parser.parse_args()
