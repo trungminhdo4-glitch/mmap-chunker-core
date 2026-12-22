@@ -56,9 +56,13 @@ consumer.
   byte-identical ranges across backends — Rust, C ABI v1.6, Python
   `plan_file_ranges`, and CLI `partition`, `partition-files`, and `tail`
 - Bounded reverse tail planning (`mmap-chunker tail FILE --records K --max-bytes B`,
-  `plan_tail_ranges`, `MmapChunker::scan_tail_records`) — locates the last complete
-  delimiter-aligned records from EOF in `O(tail_window)` reads without full-file scans
-  or torn records
+  `plan_tail_ranges`, `MmapChunker::scan_tail_records`) — locates the last
+  delimiter-aligned records from EOF in `O(tail_window)` reads without full-file scans.
+  A record is never cut by the byte budget. Bytes after the last delimiter count as
+  the final record: if a writer is still appending, check that the last range ends
+  with the delimiter before you parse it. Delimiters that can overlap themselves
+  (such as `\n\n` in `\n\n\n`) are matched from EOF and may give other record
+  boundaries than a forward scan
 - Zero-copy `CChunkView` — chunk pointers reference the mapped file directly
 - `MADV_SEQUENTIAL` hint for sequential scan throughput
 - Panic containment at all FFI boundaries
