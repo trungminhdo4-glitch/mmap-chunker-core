@@ -777,7 +777,7 @@ fn next_record_boundary_sourced(
         // already a record boundary.
         let byte = delimiter[0];
         if target >= 1 && target <= file_len {
-            let filled = fill_from(source, target - 1, &mut buffer[..1]).map_err(&read_error)?;
+            let filled = fill_from(source, target - 1, &mut buffer[..1]).map_err(read_error)?;
             if filled == 1 && buffer[0] == byte {
                 state.scan_from = target.max(state.scan_from);
                 state.cached_boundary = Some(target);
@@ -791,7 +791,7 @@ fn next_record_boundary_sourced(
                 break file_len;
             }
             let want = buffer.len().min(file_len - offset);
-            let filled = fill_from(source, offset, &mut buffer[..want]).map_err(&read_error)?;
+            let filled = fill_from(source, offset, &mut buffer[..want]).map_err(read_error)?;
             if filled == 0 {
                 break file_len;
             }
@@ -815,7 +815,7 @@ fn next_record_boundary_sourced(
     // follows a complete delimiter pattern is accepted exactly.
     let dlen = delimiter.len();
     if target >= dlen && target <= file_len {
-        let filled = fill_from(source, target - dlen, &mut buffer[..dlen]).map_err(&read_error)?;
+        let filled = fill_from(source, target - dlen, &mut buffer[..dlen]).map_err(read_error)?;
         if filled == dlen && buffer[..dlen] == delimiter[..] {
             state.scan_from = target.max(state.scan_from);
             state.cached_boundary = Some(target);
@@ -830,7 +830,7 @@ fn next_record_boundary_sourced(
             break file_len;
         }
         let want = buffer.len().min(file_len - offset);
-        let filled = fill_from(source, offset, &mut buffer[..want]).map_err(&read_error)?;
+        let filled = fill_from(source, offset, &mut buffer[..want]).map_err(read_error)?;
         if filled == 0 {
             break file_len;
         }
