@@ -597,6 +597,75 @@ mod differential_tests {
     }
 
     #[test]
+    fn rfind_byte_swar_no_cross_byte_borrow_false_positives() {
+        // Regression: loading little-endian + `leading_zeros()` allowed a
+        // borrow from `xored == 0x00` in lane `k` to corrupt lane `k + 1`
+        // when `haystack[start + k + 1] == delimiter ^ 0x01`, returning
+        // `start + k + 1` instead of `start + k`.
+        let fixtures: &[(&[u8], u8, usize)] = &[
+            (b"aaaa,-12", b',', 4),
+            (b"aaaa !ab", b' ', 4),
+            (b"aaaa\n\x0bab", b'\n', 4),
+            (b"aaaa,---", b',', 4),
+            (b"aaaa !!!", b' ', 4),
+            (b"aaaa\n\x0b\x0b\x0b", b'\n', 4),
+        ];
+
+        for &(sample, delimiter, expected_pos) in fixtures {
+            for prefix in 0..8 {
+                // Pad with non-matching filler on both ends so `sample`
+                // exercises every possible 8-byte alignment inside the SWAR loop.
+                let filler = delimiter ^ 0x55;
+                let mut buf = vec![filler; prefix + sample.len() + 8];
+                buf[prefix..prefix + sample.len()].copy_from_slice(sample);
+                let haystack = &buf[prefix..];
+                assert_eq!(
+                    rfind_byte_swar(haystack, delimiter),
+                    Some(expected_pos),
+                    "fixture={sample:?} delimiter={delimiter:#04x} prefix={prefix}"
+                );
+                assert_eq!(
+                    rfind_byte_swar(haystack, delimiter),
+                    haystack.iter().rposition(|&b| b == delimiter),
+                );
+            }
+        }
+
+        // Exhaustively test every lane position 0..8 with `[delim, delim ^ 1]`
+        // and contiguous runs of `delim ^ 1` across all 8 alignments.
+        for delimiter in [0x00u8, b'\n', b' ', b',', 0x7f, 0x80, 0xfe, 0xff] {
+            let borrow_byte = delimiter ^ 0x01;
+            let filler = delimiter ^ 0x55;
+            for prefix in 0..8 {
+                for lane in 0..8 {
+                    // Single adjacent borrow byte after `delimiter`.
+                    let mut buf = vec![filler; prefix + 16];
+                    let pos = prefix + lane;
+                    buf[pos] = delimiter;
+                    buf[pos + 1] = borrow_byte;
+                    let haystack = &buf[prefix..];
+                    assert_eq!(
+                        rfind_byte_swar(haystack, delimiter),
+                        Some(lane),
+                        "single borrow_byte failed: delimiter={delimiter:#04x} prefix={prefix} lane={lane}"
+                    );
+
+                    // Contiguous run of `delimiter ^ 1` filling the remainder of the buffer.
+                    for b in &mut buf[pos + 1..] {
+                        *b = borrow_byte;
+                    }
+                    let haystack = &buf[prefix..];
+                    assert_eq!(
+                        rfind_byte_swar(haystack, delimiter),
+                        Some(lane),
+                        "contiguous borrow_byte run failed: delimiter={delimiter:#04x} prefix={prefix} lane={lane}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn partition_oracle_matches_deterministic_fixtures() {
         let cases: &[(&[u8], usize, u8)] = &[
             (b"", 4, b'\n'),
@@ -1440,16 +1509,21 @@ pub(crate) fn rfind_byte_swar(haystack: &[u8], delimiter: u8) -> Option<usize> {
         }
     }
 
-    // Phase 2: SWAR main loop (8-byte reads, right to left)
+    // Phase 2: SWAR main loop (8-byte reads, right to left).
+    // Load big-endian so the rightmost byte (`start + 7`) sits in bits 0..7.
+    // A borrow from `xored.wrapping_sub(lo)` propagates only toward higher
+    // bit positions (earlier bytes in the slice), never toward lower bit
+    // positions; `trailing_zeros()` therefore always selects the true
+    // rightmost matching lane without false positives from `delimiter ^ 0x01`.
     while end >= 8 {
         let start = end - 8;
         let chunk: [u8; 8] = haystack[start..end].try_into().unwrap();
-        let word = u64::from_le_bytes(chunk);
+        let word = u64::from_be_bytes(chunk);
         let xored = word ^ pattern;
 
         let has_zero = xored.wrapping_sub(lo) & !xored & hi;
         if has_zero != 0 {
-            return Some(start + 7 - (has_zero.leading_zeros() / 8) as usize);
+            return Some(start + 7 - (has_zero.trailing_zeros() / 8) as usize);
         }
         end = start;
     }
