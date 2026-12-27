@@ -1008,3 +1008,42 @@ fn single_file_and_files_agree_on_exact_targets() {
     }
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn sourced_refuses_directories_with_mmap_parity() {
+    let (directory, paths) = write_sources("sourced_dir_refusal", &[b"a\nb\nc\nd\n"]);
+    let subdir = directory.join("nested_dir");
+    fs::create_dir_all(&subdir).unwrap();
+
+    // Regression: previously `partition-files --source pread|windowed`
+    // only called `fs::metadata` in Phase 1 and never checked regular-file
+    // eligibility, so passing a directory alone (or with `--parts 1`, or
+    // alongside a regular file) silently succeeded while `--source mmap`
+    // failed closed.
+    let dir_only = [subdir.as_path()];
+    let mixed = [subdir.as_path(), paths[0].as_path()];
+
+    for mode in ["mmap", "windowed", "pread"] {
+        for parts in [1usize, 4] {
+            for input in [&dir_only[..], &mixed[..]] {
+                let output =
+                    run_partition_files_sourced(input, parts, Some(b'\n'), None, mode, None);
+                assert!(
+                    !output.status.success(),
+                    "mode={mode} parts={parts} input={input:?} unexpectedly accepted a directory"
+                );
+                assert!(
+                    output.stdout.is_empty(),
+                    "mode={mode} emitted stdout despite directory error"
+                );
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("not a regular file"),
+                    "mode={mode} parts={parts} stderr did not report non-regular file: {stderr}"
+                );
+            }
+        }
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}

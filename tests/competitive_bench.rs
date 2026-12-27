@@ -842,6 +842,130 @@ fn bench_lane_f_scan_amplification() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Lane G — Reverse tail scanning & multi-backend partition planning
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn bench_lane_g_tail_and_backends() {
+    use mmap_chunker_core::find_tail_record_boundaries;
+    use mmap_chunker_core::source::{
+        plan_partition_ranges, plan_tail_ranges, PlannerOptions, SourceMode,
+    };
+
+    println!("\n═══ Lane G: Reverse tail scanning & multi-backend planning ═══");
+    let sample_count = 11;
+
+    // 1. Reverse scan on 1 MiB delimiterless / giant-record buffer (worst-case reverse scan)
+    let blob_1m = vec![b'x'; 1_048_576];
+    {
+        let mut ns = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            ns.push(elapsed_per_iter(30, || {
+                let d = black_box(&blob_1m);
+                let res = find_tail_record_boundaries(d, Some(1), None, black_box(b"\n"));
+                black_box(res);
+            }));
+        }
+        bench_print("tail rev 1MiB absent (\\n)", &ns, blob_1m.len() as f64);
+    }
+    {
+        let mut ns = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            ns.push(elapsed_per_iter(30, || {
+                let d = black_box(&blob_1m);
+                let res = find_tail_record_boundaries(d, Some(1), None, black_box(b"\r\n"));
+                black_box(res);
+            }));
+        }
+        bench_print("tail rev 1MiB absent (\\r\\n)", &ns, blob_1m.len() as f64);
+    }
+
+    // 2. Reverse tail scan on 1 MiB JSONL (last 64 records, ~5 KiB tail window)
+    let jsonl_1m = make_jsonl(1_048_576);
+    let tail_ranges = find_tail_record_boundaries(&jsonl_1m, Some(64), None, b"\n");
+    let tail_bytes = tail_ranges.last().unwrap().1 - tail_ranges.first().unwrap().0;
+    {
+        let mut ns = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            ns.push(elapsed_per_iter(500, || {
+                let d = black_box(&jsonl_1m);
+                let res = find_tail_record_boundaries(d, Some(64), None, black_box(b"\n"));
+                black_box(res);
+            }));
+        }
+        bench_print("tail rev 1MiB JSONL last-64", &ns, tail_bytes as f64);
+    }
+
+    // 3. Multi-backend partition planning on 16 MiB JSONL (64 partitions, warm cache)
+    let dir = std::env::temp_dir().join("mmap_bench_g");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench_16mb.jsonl");
+    let content = make_jsonl(16 * 1024 * 1024);
+    std::fs::write(&path, &content).unwrap();
+
+    let ref_ranges = mmap_chunker_core::scanner::find_partition_boundaries(&content, 64, b'\n');
+
+    for mode in [SourceMode::Mmap, SourceMode::Windowed, SourceMode::Pread] {
+        let options = PlannerOptions::new(mode);
+        let check = unsafe { plan_partition_ranges(&path, 64, b"\n", &options).unwrap() };
+        assert_eq!(check, ref_ranges, "backend parity mismatch for {mode:?}");
+
+        let mut ns = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            ns.push(elapsed_per_iter(5, || {
+                let res = unsafe {
+                    plan_partition_ranges(
+                        black_box(&path),
+                        black_box(64),
+                        black_box(b"\n"),
+                        &options,
+                    )
+                    .unwrap()
+                };
+                black_box(res);
+            }));
+        }
+        let p50 = median(ns.clone());
+        println!(
+            "  plan 16MiB 64-way {:10}                  p50={:>9.1}μs  p10={:>9.1}  p90={:>9.1}",
+            mode.as_str(),
+            p50 / 1000.0,
+            percentile(&ns, 0.10) / 1000.0,
+            percentile(&ns, 0.90) / 1000.0,
+        );
+    }
+
+    // 4. Multi-backend tail planning on 16 MiB JSONL (last 64 records, warm cache)
+    let ref_tail = find_tail_record_boundaries(&content, Some(64), None, b"\n");
+    for mode in [SourceMode::Mmap, SourceMode::Windowed, SourceMode::Pread] {
+        let options = PlannerOptions::new(mode);
+        let check = unsafe { plan_tail_ranges(&path, Some(64), None, b"\n", &options).unwrap() };
+        assert_eq!(check, ref_tail, "tail backend parity mismatch for {mode:?}");
+
+        let mut ns = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            ns.push(elapsed_per_iter(5, || {
+                let res = unsafe {
+                    plan_tail_ranges(black_box(&path), Some(64), None, black_box(b"\n"), &options)
+                        .unwrap()
+                };
+                black_box(res);
+            }));
+        }
+        let p50 = median(ns.clone());
+        println!(
+            "  tail 16MiB last-64 {:10}                 p50={:>9.1}μs  p10={:>9.1}  p90={:>9.1}",
+            mode.as_str(),
+            p50 / 1000.0,
+            percentile(&ns, 0.10) / 1000.0,
+            percentile(&ns, 0.90) / 1000.0,
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Main entry point
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -891,6 +1015,7 @@ fn competitive_bench() {
     bench_lane_d_partition_quality();
     bench_lane_e_mmap_vs_read();
     bench_lane_f_scan_amplification();
+    bench_lane_g_tail_and_backends();
 
     println!("\n═══ Complete ═══\n");
 }

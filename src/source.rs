@@ -477,28 +477,52 @@ pub fn plan_partition_boundaries(
             continue;
         }
 
-        // Exact-target acceptance (mirrors the slice planner): when the
-        // `dlen` bytes immediately before `target` are a complete
-        // delimiter, the target is already a boundary. The tail read
-        // tolerates short reads so dribble sources stay exact too.
-        if target >= dlen {
-            let mut tail_read = 0usize;
-            while tail_read < dlen {
-                let read =
-                    source.read_at(target - dlen + tail_read, &mut buffer[tail_read..dlen])?;
-                if read == 0 {
-                    break;
-                }
-                tail_read += read;
-            }
-            if tail_read == dlen && buffer[..dlen] == delimiter[..] {
+        // Exact-target acceptance + coalesced initial forward probe:
+        // When `target >= dlen`, read `[target - dlen .. target + initial_probe]`
+        // in one `read_at` call instead of issuing a tiny `dlen`-byte read
+        // followed by a separate 4 KiB forward probe. On dense inputs this
+        // halves `pread` syscalls and `windowed` mutex acquisitions while
+        // preserving exact parity (including dribble sources).
+        let search_from = if target >= dlen {
+            let read_start = target - dlen;
+            let initial_forward = dlen.max(ADAPTIVE_INITIAL_PROBE_BYTES);
+            let want = dlen
+                .saturating_add(initial_forward)
+                .min(buffer.len())
+                .min(file_len - read_start);
+            let filled = read_full_at(source, read_start, &mut buffer[..want])?;
+            if filled >= dlen && buffer[..dlen] == delimiter[..] {
                 boundaries.push(target);
                 last_boundary = target;
                 continue;
             }
-        }
+            if filled > dlen {
+                if let Some(rel_pos) =
+                    scanner::find_pattern_in_slice(&buffer[dlen..filled], delimiter)
+                {
+                    let boundary = target
+                        .saturating_add(rel_pos)
+                        .saturating_add(dlen)
+                        .min(file_len);
+                    boundaries.push(boundary);
+                    last_boundary = boundary;
+                    continue;
+                }
+                if read_start.saturating_add(filled) >= file_len {
+                    boundaries.push(file_len);
+                    break;
+                }
+                let forward_scanned = filled - dlen;
+                let overlap = dlen.saturating_sub(1);
+                target.saturating_add(forward_scanned.saturating_sub(overlap))
+            } else {
+                target
+            }
+        } else {
+            target
+        };
 
-        match find_pattern_from(source, target, delimiter, &mut buffer)? {
+        match find_pattern_from(source, search_from, delimiter, &mut buffer)? {
             Some(position) => {
                 let boundary = position.saturating_add(dlen).min(file_len);
                 boundaries.push(boundary);
@@ -1485,5 +1509,32 @@ mod tests {
         assert!(err.to_string().contains("not a regular file"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesced_probe_uses_single_read_per_dense_target() {
+        // Dense misaligned JSONL: previously each non-exact target issued two
+        // `read_at` calls (1 byte for exact-target check + 4 KiB forward probe),
+        // totaling 2*(N-1) reads. Coalescing both into one `[target-dlen..]`
+        // read cuts `read_at` calls to <= (N-1).
+        let line = b"{\"id\":42,\"status\":\"ok\",\"payload\":\"dense-jsonl-record-data\"}\n";
+        let mut content = Vec::with_capacity(512 * 1024 + 64);
+        while content.len() < 512 * 1024 {
+            content.extend_from_slice(line);
+        }
+        content.extend_from_slice(&[b'x'; 19]);
+
+        let parts = 32usize;
+        let expected = scanner::find_partition_boundaries_pattern(&content, parts, b"\n");
+        let source = CountingSource::new(&content, usize::MAX);
+        let actual =
+            plan_partition_boundaries(&source, parts, b"\n", DEFAULT_SCAN_BUFFER_BYTES).unwrap();
+        assert_eq!(actual, expected);
+        let (calls, _, _) = source.totals();
+        assert!(
+            calls <= (parts - 1) as u64,
+            "expected <= {} read_at calls for {parts}-way dense plan, got {calls}",
+            parts - 1
+        );
     }
 }
