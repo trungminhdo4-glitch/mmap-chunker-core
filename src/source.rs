@@ -307,17 +307,85 @@ impl PlannerOptions {
     }
 }
 
+/// Lazily-allocated, exponentially growing scan buffer bounded by `max_len`.
+///
+/// Avoids eagerly allocating and zero-initializing `DEFAULT_SCAN_BUFFER_BYTES`
+/// (1 MiB) on every call when dense inputs only require a 4 KiB probe. Starts
+/// empty and grows on demand (2x current length or `needed`, capped at
+/// `max_len`) using fallible `try_reserve_exact` so extreme allocations return
+/// [`io::ErrorKind::OutOfMemory`] instead of aborting the process.
+#[derive(Debug)]
+pub(crate) struct LazyScanBuffer {
+    buf: Vec<u8>,
+    max_len: usize,
+}
+
+impl LazyScanBuffer {
+    pub(crate) fn new(max_len: usize) -> io::Result<Self> {
+        let max_len = max_len.max(1);
+        if max_len > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("scan buffer size {max_len} bytes exceeds the addressable limit"),
+            ));
+        }
+        Ok(Self {
+            buf: Vec::new(),
+            max_len,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn max_len(&self) -> usize {
+        self.max_len
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn allocated_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Ensure the buffer has at least `needed.min(self.max_len)` bytes and
+    /// return `&mut self.buf[..target]`.
+    pub(crate) fn ensure_slice_mut(&mut self, needed: usize) -> io::Result<&mut [u8]> {
+        let target = needed.min(self.max_len);
+        if target > self.buf.len() {
+            let grow_to = if self.buf.is_empty() {
+                target
+            } else {
+                self.buf
+                    .len()
+                    .saturating_mul(2)
+                    .max(target)
+                    .min(self.max_len)
+            };
+            let additional = grow_to - self.buf.len();
+            self.buf.try_reserve_exact(additional).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("failed to allocate {grow_to}-byte scan buffer"),
+                )
+            })?;
+            self.buf.resize(grow_to, 0);
+        }
+        Ok(&mut self.buf[..target])
+    }
+}
+
 /// Find the first occurrence of `delimiter` at an absolute offset
 /// `>= from`, reading through `source` with adaptive probe sizes.
 ///
 /// The first probe covers `max(delimiter.len(), 4096)` bytes (capped at
-/// `buffer.len()`); each miss doubles the probe up to `buffer.len()`.
-/// Dense inputs therefore stop after one small read instead of a full
-/// 1 MiB fixed probe, while sparse inputs converge to the previous
-/// fixed-size behavior. The caller's `buffer` is reused as the backing
-/// store (prefix `buffer[..probe_len]`), so no allocation occurs on
-/// expansion and arbitrarily long delimiters are handled within the
-/// existing `max(scan_buffer, dlen)` sizing.
+/// `buffer.max_len()`); each miss doubles the probe up to `buffer.max_len()`.
+/// Dense inputs therefore stop after one small read and allocate only ~4 KiB
+/// instead of a full 1 MiB buffer, while sparse inputs grow exponentially up
+/// to `buffer.max_len()`.
 ///
 /// Buffers overlap by `delimiter.len() - 1` bytes so a pattern that
 /// spans two reads is still found. Returns `None` when the pattern does
@@ -326,20 +394,20 @@ pub(crate) fn find_pattern_from(
     source: &dyn ByteSource,
     from: usize,
     delimiter: &[u8],
-    buffer: &mut [u8],
+    buffer: &mut LazyScanBuffer,
 ) -> io::Result<Option<usize>> {
     let file_len = source.len();
     let dlen = delimiter.len();
     debug_assert!(dlen > 0);
-    debug_assert!(buffer.len() >= dlen);
-    if buffer.is_empty() || dlen == 0 {
+    debug_assert!(buffer.max_len() >= dlen);
+    if buffer.max_len() == 0 || dlen == 0 {
         return Ok(None);
     }
 
     // Start small for dense inputs; cap at the existing maximum so a
     // single probe never exceeds the fixed-probe budget. `max(dlen, 4096)`
     // guarantees the first probe can hold one complete pattern.
-    let max_probe = buffer.len();
+    let max_probe = buffer.max_len();
     let mut probe_len = dlen.max(ADAPTIVE_INITIAL_PROBE_BYTES).min(max_probe);
 
     let mut offset = from;
@@ -354,20 +422,13 @@ pub(crate) fn find_pattern_from(
         // starve the pattern matcher: a 1-byte read can never hold a
         // multi-byte delimiter.
         let want = probe_len.min(file_len - offset);
-        let mut filled = 0usize;
-        while filled < want {
-            let read = source.read_at(offset + filled, &mut buffer[filled..want])?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-        }
-        let read = filled;
+        let slice = buffer.ensure_slice_mut(want)?;
+        let read = read_full_at(source, offset, slice)?;
         if read == 0 {
             return Ok(None);
         }
 
-        if let Some(position) = scanner::find_pattern_in_slice(&buffer[..read], delimiter) {
+        if let Some(position) = scanner::find_pattern_in_slice(&slice[..read], delimiter) {
             return Ok(Some(offset + position));
         }
 
@@ -443,29 +504,13 @@ pub fn plan_partition_boundaries(
 
     let dlen = delimiter.len();
     let n = num_partitions.min(file_len);
-    // Fallible reservation: `vec![0u8; len]` would panic on capacity
-    // overflow (len > isize::MAX) and abort the process on allocator
-    // failure, turning an extreme caller size into process death.
-    // `try_reserve_exact` reports allocation failure so it surfaces as
-    // `Err`; sizes past the platform `Vec` capacity bound are rejected
-    // up front. The following `resize` cannot grow again: the exact
-    // reservation already covers `buffer_len`, so it only writes zeros
-    // and sets the length.
+    // Lazy exponential buffer bounded by `max(scan_buffer_bytes, dlen, 1)`:
+    // validates the addressable bound up front and grows on demand via
+    // fallible `try_reserve_exact` so dense inputs allocate ~4 KiB instead of
+    // zeroing 1 MiB up front, while extreme unallocatable growth surfaces as
+    // `Err(OutOfMemory)` rather than aborting the process.
     let buffer_len = scan_buffer_bytes.max(dlen).max(1);
-    if buffer_len > isize::MAX as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("scan buffer size {buffer_len} bytes exceeds the addressable limit"),
-        ));
-    }
-    let mut buffer = Vec::new();
-    buffer.try_reserve_exact(buffer_len).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("failed to allocate {buffer_len}-byte scan buffer"),
-        )
-    })?;
-    buffer.resize(buffer_len, 0);
+    let mut buffer = LazyScanBuffer::new(buffer_len)?;
 
     let mut boundaries = Vec::new();
     let mut last_boundary: usize = 0;
@@ -488,17 +533,18 @@ pub fn plan_partition_boundaries(
             let initial_forward = dlen.max(ADAPTIVE_INITIAL_PROBE_BYTES);
             let want = dlen
                 .saturating_add(initial_forward)
-                .min(buffer.len())
+                .min(buffer.max_len())
                 .min(file_len - read_start);
-            let filled = read_full_at(source, read_start, &mut buffer[..want])?;
-            if filled >= dlen && buffer[..dlen] == delimiter[..] {
+            let slice = buffer.ensure_slice_mut(want)?;
+            let filled = read_full_at(source, read_start, slice)?;
+            if filled >= dlen && slice[..dlen] == delimiter[..] {
                 boundaries.push(target);
                 last_boundary = target;
                 continue;
             }
             if filled > dlen {
                 if let Some(rel_pos) =
-                    scanner::find_pattern_in_slice(&buffer[dlen..filled], delimiter)
+                    scanner::find_pattern_in_slice(&slice[dlen..filled], delimiter)
                 {
                     let boundary = target
                         .saturating_add(rel_pos)
@@ -620,13 +666,13 @@ pub(crate) fn rfind_pattern_within(
     floor: usize,
     limit: usize,
     delimiter: &[u8],
-    buffer: &mut [u8],
+    buffer: &mut LazyScanBuffer,
     cache: &mut ProbeCache,
 ) -> io::Result<Option<usize>> {
     let dlen = delimiter.len();
     debug_assert!(dlen > 0);
-    debug_assert!(buffer.len() >= dlen);
-    if buffer.is_empty() || dlen == 0 || limit < floor.saturating_add(dlen) {
+    debug_assert!(buffer.max_len() >= dlen);
+    if buffer.max_len() == 0 || dlen == 0 || limit < floor.saturating_add(dlen) {
         return Ok(None);
     }
 
@@ -636,7 +682,7 @@ pub(crate) fn rfind_pattern_within(
     if cache.len > 0 && (cache.start..=cache_end).contains(&limit) {
         let lo = floor.max(cache.start);
         if limit >= lo.saturating_add(dlen) {
-            let slice = &buffer[lo - cache.start..limit - cache.start];
+            let slice = &buffer.as_slice()[lo - cache.start..limit - cache.start];
             if let Some(rel_pos) = scanner::rfind_pattern_in_slice(slice, delimiter) {
                 return Ok(Some(lo + rel_pos));
             }
@@ -650,7 +696,7 @@ pub(crate) fn rfind_pattern_within(
         window_end = limit.min(cache.start.saturating_add(dlen - 1));
     }
 
-    let max_probe = buffer.len();
+    let max_probe = buffer.max_len();
     let mut probe_len = dlen.max(ADAPTIVE_INITIAL_PROBE_BYTES).min(max_probe);
 
     while window_end >= floor.saturating_add(dlen) {
@@ -658,7 +704,8 @@ pub(crate) fn rfind_pattern_within(
         let want = probe_len.min(avail);
         let window_start = window_end - want;
 
-        let filled = read_full_at(source, window_start, &mut buffer[..want])?;
+        let slice = buffer.ensure_slice_mut(want)?;
+        let filled = read_full_at(source, window_start, slice)?;
         *cache = ProbeCache {
             start: window_start,
             len: filled,
@@ -667,7 +714,7 @@ pub(crate) fn rfind_pattern_within(
             return Ok(None);
         }
 
-        if let Some(rel_pos) = scanner::rfind_pattern_in_slice(&buffer[..filled], delimiter) {
+        if let Some(rel_pos) = scanner::rfind_pattern_in_slice(&slice[..filled], delimiter) {
             return Ok(Some(window_start + rel_pos));
         }
 
@@ -722,20 +769,7 @@ pub fn plan_tail_boundaries(
 
     let dlen = delimiter.len();
     let buffer_len = scan_buffer_bytes.max(dlen).max(1);
-    if buffer_len > isize::MAX as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("scan buffer size {buffer_len} bytes exceeds the addressable limit"),
-        ));
-    }
-    let mut buffer = Vec::new();
-    buffer.try_reserve_exact(buffer_len).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("failed to allocate {buffer_len}-byte scan buffer"),
-        )
-    })?;
-    buffer.resize(buffer_len, 0);
+    let mut buffer = LazyScanBuffer::new(buffer_len)?;
 
     let mut rev_ranges = Vec::new();
     let mut record_end = file_len;
@@ -766,12 +800,25 @@ pub fn plan_tail_boundaries(
 
         let ends_with_delim = if record_end == file_len {
             if record_end >= dlen {
-                let filled = read_full_at(source, record_end - dlen, &mut buffer[..dlen])?;
+                // Coalesce the EOF delimiter check with the initial reverse
+                // probe window (bounded by any max_bytes budget) so dense
+                // tails within 4 KiB issue 1 read_at call instead of 2.
+                let budget_cap = max_bytes
+                    .map(|b| b.saturating_add(dlen))
+                    .unwrap_or(usize::MAX);
+                let want = ADAPTIVE_INITIAL_PROBE_BYTES
+                    .max(dlen)
+                    .min(buffer.max_len())
+                    .min(record_end)
+                    .min(budget_cap);
+                let window_start = record_end - want;
+                let slice = buffer.ensure_slice_mut(want)?;
+                let filled = read_full_at(source, window_start, slice)?;
                 cache = ProbeCache {
-                    start: record_end - dlen,
+                    start: window_start,
                     len: filled,
                 };
-                filled == dlen && buffer[..dlen] == *delimiter
+                filled == want && slice[filled - dlen..filled] == *delimiter
             } else {
                 false
             }
@@ -1181,11 +1228,16 @@ mod tests {
             content.extend_from_slice(line);
         }
         let source = CountingSource::new(&content, usize::MAX);
-        let mut buffer = vec![0u8; DEFAULT_SCAN_BUFFER_BYTES];
+        let mut buffer = LazyScanBuffer::new(DEFAULT_SCAN_BUFFER_BYTES).unwrap();
         let found = find_pattern_from(&source, 1, b"\n", &mut buffer)
             .unwrap()
             .expect("delimiter must be found");
         assert_eq!(found, line.len() - 1, "first delimiter position");
+        assert!(
+            buffer.allocated_len() <= ADAPTIVE_INITIAL_PROBE_BYTES,
+            "lazy buffer over-allocated on dense input: {} bytes",
+            buffer.allocated_len()
+        );
         let (_, requested, returned) = source.totals();
         assert!(
             requested <= 4096,
@@ -1402,17 +1454,27 @@ mod tests {
 
     #[test]
     fn scan_buffer_unallocatable_size_returns_out_of_memory() {
-        // `isize::MAX` passes the `Vec` capacity check, so the old code
-        // attempted a ~9.2 EB zeroed allocation and the allocator aborted
-        // the process. The fixed code must return `OutOfMemory` without
-        // touching the allocator's failure path.
+        // `isize::MAX` passes the `Vec` capacity check, so an eager or
+        // unguarded allocation would attempt ~9.2 EB and abort the process.
+        // With lazy allocation:
+        // 1. Growing the buffer directly to `isize::MAX` returns `OutOfMemory`.
+        // 2. Planning a small file with `scan_buffer_bytes = isize::MAX`
+        //    allocates only the small probe window it actually needs and
+        //    succeeds without touching the allocator's failure path.
+        let mut lazy = LazyScanBuffer::new(isize::MAX as usize).unwrap();
+        let error = lazy
+            .ensure_slice_mut(isize::MAX as usize)
+            .expect_err("unallocatable growth must return OutOfMemory");
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+
+        let content = b"a\nb\nc\nd\ne\nf\n";
         let source = DribbleSource {
-            data: b"a\nb\nc\nd\ne\nf\n".to_vec(),
+            data: content.to_vec(),
             max_read: usize::MAX,
         };
-        let error = plan_partition_boundaries(&source, 2, b"\n", isize::MAX as usize)
-            .expect_err("unallocatable scan buffer must not succeed");
-        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        let actual = plan_partition_boundaries(&source, 2, b"\n", isize::MAX as usize).unwrap();
+        let expected = scanner::find_partition_boundaries_pattern(content, 2, b"\n");
+        assert_eq!(actual, expected);
     }
 
     #[test]

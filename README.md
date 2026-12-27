@@ -310,6 +310,16 @@ setup.
 
 - Source distributions (`python -m build --sdist`) rebuild the native library
   with Cargo and therefore require a Rust toolchain; wheels do not.
+- Local source-checkout testing: build the native `cdylib` and copy it into the
+  ignored package `_native/` directory before running `pytest`:
+
+  ```sh
+  cargo build --release
+  # Linux:   cp target/release/libmmap_chunker_core.so python/mmap_chunker/_native/
+  # macOS:   cp target/release/libmmap_chunker_core.dylib python/mmap_chunker/_native/
+  # Windows: copy target\release\mmap_chunker_core.dll python\mmap_chunker\_native\
+  pytest python/tests
+  ```
 - Unsupported: compressed/remote/CSV-semantics input, 32-bit platforms.
 
 See `PYTHON_WHEEL_DISTRIBUTION_ARCHITECTURE.md` for the packaging decision and

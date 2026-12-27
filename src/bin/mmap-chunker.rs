@@ -548,14 +548,13 @@ fn write_assignments(assignments: &[WorkerAssignment]) -> Result<(), String> {
 /// One on-demand source held open while its own targets are projected.
 ///
 /// Planning keeps at most one of these alive at a time, so the peak held
-/// resources are one open source plus one scan buffer (and at most one
-/// live window for `SourceMode::Windowed`; nothing mapped for
+/// resources are one open source plus one lazily-grown reusable scan buffer
+/// (and at most one live window for `SourceMode::Windowed`; nothing mapped for
 /// `SourceMode::Pread`).
 struct OpenSourced {
     index: usize,
     source: Box<dyn ByteSource>,
     state: BoundarySearchState,
-    buffer: Vec<u8>,
 }
 
 fn open_sourced(path: &Path, options: &PlannerOptions) -> Result<Box<dyn ByteSource>, String> {
@@ -669,7 +668,8 @@ fn plan_logical_partitions_sourced(
     // still performed in u128 so many independent files compose safely.
     let effective_parts = requested_parts.min(usize::try_from(total).unwrap_or(usize::MAX));
     // Every search window holds at least one complete pattern.
-    let buffer_len = options.scan_buffer_bytes.max(delimiter.len()).max(1);
+    let max_buffer_len = options.scan_buffer_bytes.max(delimiter.len()).max(1);
+    let mut scan_buffer: Vec<u8> = Vec::new();
     // Do not reserve one entry per requested partition up front: a giant
     // record or a sparse delimiter layout may collapse almost every target.
     let mut cut_points = Vec::new();
@@ -694,7 +694,8 @@ fn plan_logical_partitions_sourced(
             delimiter,
             options,
             &mut current,
-            buffer_len,
+            &mut scan_buffer,
+            max_buffer_len,
         )?;
         if projected <= last_cut {
             continue;
@@ -721,6 +722,7 @@ fn plan_logical_partitions_sourced(
     Ok(assignments)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_sourced_target(
     target: u128,
     prefixes: &[u128],
@@ -728,7 +730,8 @@ fn project_sourced_target(
     delimiter: &[u8],
     options: &PlannerOptions,
     current: &mut Option<OpenSourced>,
-    buffer_len: usize,
+    scan_buffer: &mut Vec<u8>,
+    max_buffer_len: usize,
 ) -> Result<u128, String> {
     // A source boundary is always a valid logical boundary, including the
     // boundaries around empty sources.
@@ -766,7 +769,6 @@ fn project_sourced_target(
             index: source_index,
             source,
             state: BoundarySearchState::default(),
-            buffer: vec![0u8; buffer_len],
         });
     }
     let open = current
@@ -777,10 +779,32 @@ fn project_sourced_target(
         local_target,
         delimiter,
         &mut open.state,
-        &mut open.buffer,
+        scan_buffer,
+        max_buffer_len,
         path,
     )?;
     Ok(source_start + usize_to_u128(local_boundary)?)
+}
+
+fn ensure_scan_buf(
+    buffer: &mut Vec<u8>,
+    needed: usize,
+    max_len: usize,
+) -> Result<&mut [u8], String> {
+    let target = needed.min(max_len);
+    if target > buffer.len() {
+        let grow_to = if buffer.is_empty() {
+            target
+        } else {
+            buffer.len().saturating_mul(2).max(target).min(max_len)
+        };
+        let additional = grow_to - buffer.len();
+        buffer
+            .try_reserve_exact(additional)
+            .map_err(|_| format!("failed to allocate {grow_to}-byte scan buffer"))?;
+        buffer.resize(grow_to, 0);
+    }
+    Ok(&mut buffer[..target])
 }
 
 /// Fill `buf` from `offset`, tolerating short reads (`read_at` may return
@@ -803,9 +827,12 @@ fn next_record_boundary_sourced(
     target: usize,
     delimiter: &[u8],
     state: &mut BoundarySearchState,
-    buffer: &mut [u8],
+    buffer: &mut Vec<u8>,
+    max_buffer_len: usize,
     path: &Path,
 ) -> Result<usize, String> {
+    const INITIAL_PROBE_BYTES: usize = 4096;
+
     if let Some(cached_boundary) = state.cached_boundary {
         if target < cached_boundary {
             return Ok(cached_boundary);
@@ -813,77 +840,64 @@ fn next_record_boundary_sourced(
     }
 
     let file_len = source.len();
-    let read_error = |error: std::io::Error| format!("failed to read {}: {error}", path.display());
-    if delimiter.len() == 1 {
-        // Exact-target acceptance mirrors the slice oracle
-        // (scanner::find_partition_boundaries) and the multi-byte path
-        // below: a target that immediately follows the delimiter byte is
-        // already a record boundary.
-        let byte = delimiter[0];
-        if target >= 1 && target <= file_len {
-            let filled = fill_from(source, target - 1, &mut buffer[..1]).map_err(read_error)?;
-            if filled == 1 && buffer[0] == byte {
-                state.scan_from = target.max(state.scan_from);
-                state.cached_boundary = Some(target);
-                return Ok(target);
-            }
-        }
-        let scan_from = target.max(state.scan_from);
-        let mut offset = scan_from;
-        let boundary = loop {
-            if offset >= file_len {
-                break file_len;
-            }
-            let want = buffer.len().min(file_len - offset);
-            let filled = fill_from(source, offset, &mut buffer[..want]).map_err(read_error)?;
-            if filled == 0 {
-                break file_len;
-            }
-            if let Some(relative) = buffer[..filled].iter().position(|b| *b == byte) {
-                break offset
-                    .saturating_add(relative)
-                    .saturating_add(1)
-                    .min(file_len);
-            }
-            if offset.saturating_add(filled) >= file_len {
-                break file_len;
-            }
-            offset = offset.saturating_add(filled);
-        };
-        state.scan_from = boundary;
-        state.cached_boundary = Some(boundary);
-        return Ok(boundary);
-    }
-
-    // Mirror the multi-byte exact-target semantics: a target that already
-    // follows a complete delimiter pattern is accepted exactly.
     let dlen = delimiter.len();
+    let read_error = |error: std::io::Error| format!("failed to read {}: {error}", path.display());
+
+    // Exact-target acceptance + coalesced initial forward probe:
+    // if `target` already follows a complete delimiter, accept it; otherwise
+    // reuse the forward bytes already read in the same syscall.
+    let mut scan_from = target.max(state.scan_from);
     if target >= dlen && target <= file_len {
-        let filled = fill_from(source, target - dlen, &mut buffer[..dlen]).map_err(read_error)?;
-        if filled == dlen && buffer[..dlen] == delimiter[..] {
+        let read_start = target - dlen;
+        let want = if scan_from == target {
+            dlen.saturating_add(dlen.max(INITIAL_PROBE_BYTES))
+                .min(max_buffer_len)
+                .min(file_len - read_start)
+        } else {
+            dlen
+        };
+        let slice = ensure_scan_buf(buffer, want, max_buffer_len)?;
+        let filled = fill_from(source, read_start, slice).map_err(read_error)?;
+        if filled >= dlen && slice[..dlen] == delimiter[..] {
             state.scan_from = target.max(state.scan_from);
             state.cached_boundary = Some(target);
             return Ok(target);
         }
+        if scan_from == target && filled > dlen {
+            if let Some(relative) = find_first_pattern_from(&slice[dlen..filled], delimiter) {
+                let boundary = target
+                    .saturating_add(relative)
+                    .saturating_add(dlen)
+                    .min(file_len);
+                state.scan_from = boundary;
+                state.cached_boundary = Some(boundary);
+                return Ok(boundary);
+            }
+            if read_start.saturating_add(filled) >= file_len {
+                state.scan_from = file_len;
+                state.cached_boundary = Some(file_len);
+                return Ok(file_len);
+            }
+            let forward_scanned = filled - dlen;
+            let overlap = dlen.saturating_sub(1);
+            scan_from = target.saturating_add(forward_scanned.saturating_sub(overlap));
+        }
     }
 
-    let scan_from = target.max(state.scan_from);
+    let mut probe_len = dlen.max(INITIAL_PROBE_BYTES).min(max_buffer_len);
     let mut offset = scan_from;
     let boundary = loop {
         if offset >= file_len {
             break file_len;
         }
-        let want = buffer.len().min(file_len - offset);
-        let filled = fill_from(source, offset, &mut buffer[..want]).map_err(read_error)?;
+        let want = probe_len.min(file_len - offset);
+        let slice = ensure_scan_buf(buffer, want, max_buffer_len)?;
+        let filled = fill_from(source, offset, slice).map_err(read_error)?;
         if filled == 0 {
             break file_len;
         }
-        // The advance below re-reads the last `dlen - 1` bytes, so a
-        // pattern spanning two reads still appears whole in some buffer;
-        // matching inside filled bytes (overlap-safe, one-byte steps)
-        // therefore has the same observable contract as the slice search.
         if filled >= dlen {
-            if let Some(relative) = find_first_pattern_from(&buffer[..filled], delimiter) {
+            if let Some(relative) = find_first_pattern_from(&slice[..filled], delimiter) {
                 break offset
                     .saturating_add(relative)
                     .saturating_add(dlen)
@@ -894,6 +908,9 @@ fn next_record_boundary_sourced(
             break file_len;
         }
         offset = offset.saturating_add(filled.saturating_sub(dlen.saturating_sub(1)).max(1));
+        if probe_len < max_buffer_len {
+            probe_len = probe_len.saturating_mul(2).min(max_buffer_len);
+        }
     };
     state.scan_from = boundary;
     state.cached_boundary = Some(boundary);
