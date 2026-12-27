@@ -586,6 +586,51 @@ fn emit_file_partitions_sourced(
     write_assignments(&assignments)
 }
 
+/// Fail-closed regular-file eligibility check for Phase 1 of sourced
+/// `partition-files`, matching the mmap/windowed/pread openers so directories,
+/// FIFOs, sockets, and other non-regular inputs are rejected before any
+/// prefix calculation or output (even with `--parts 1` or empty directories).
+fn probe_regular_file_len(path: &Path) -> Result<u64, String> {
+    let link_meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+    let meta = if link_meta.file_type().is_symlink() {
+        std::fs::metadata(path)
+            .map_err(|error| format!("failed to open {}: {error}", path.display()))?
+    } else {
+        link_meta
+    };
+    let file_type = meta.file_type();
+    if file_type.is_dir() {
+        return Err(format!(
+            "failed to open {}: not a regular file: is a directory",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if file_type.is_fifo() {
+            return Err(format!(
+                "failed to open {}: not a regular file: is a fifo",
+                path.display()
+            ));
+        }
+        if file_type.is_socket() {
+            return Err(format!(
+                "failed to open {}: not a regular file: is a socket",
+                path.display()
+            ));
+        }
+    }
+    if !file_type.is_file() {
+        return Err(format!(
+            "failed to open {}: not a regular file: unsupported file type",
+            path.display()
+        ));
+    }
+    Ok(meta.len())
+}
+
 fn plan_logical_partitions_sourced(
     paths: &[PathBuf],
     requested_parts: usize,
@@ -596,15 +641,14 @@ fn plan_logical_partitions_sourced(
         return Ok(Vec::new());
     }
 
-    // Phase 1: lengths only — no mappings, no held handles. Every path is
-    // statted up front so a missing file fails before any output, matching
-    // the legacy open-everything-first atomicity.
+    // Phase 1: lengths and regular-file eligibility only — no mappings, no
+    // held handles. Every path is validated up front so missing files or
+    // non-regular inputs (directories, fifos, sockets) fail before any output,
+    // matching the legacy mmap open-everything-first atomicity.
     let mut prefixes = Vec::with_capacity(paths.len() + 1);
     prefixes.push(0u128);
     for path in paths {
-        let len = std::fs::metadata(path)
-            .map_err(|error| format!("failed to open {}: {error}", path.display()))?
-            .len();
+        let len = probe_regular_file_len(path)?;
         let previous = *prefixes
             .last()
             .ok_or_else(|| "internal error: missing logical prefix".to_owned())?;

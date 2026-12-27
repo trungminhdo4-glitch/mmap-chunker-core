@@ -51,7 +51,7 @@ pub fn find_chunk_boundaries(data: &[u8], chunk_size: usize, delimiter: u8) -> V
 mod differential_tests {
     use super::{
         find_byte_swar, find_chunk_boundaries, find_chunk_boundaries_pattern,
-        find_partition_boundaries, find_partition_boundaries_pattern, ChunkCursor,
+        find_partition_boundaries, find_partition_boundaries_pattern, rfind_byte_swar, ChunkCursor,
         PatternChunkCursor,
     };
 
@@ -583,6 +583,11 @@ mod differential_tests {
                             scalar_byte_position(haystack, delimiter),
                             "SWAR mismatch: seed={SWAR_SEED:#018x}, case={case}, prefix={prefix}, len={len}, delimiter={delimiter:#04x}, haystack={haystack:?}"
                         );
+                        assert_eq!(
+                            rfind_byte_swar(haystack, delimiter),
+                            haystack.iter().rposition(|&b| b == delimiter),
+                            "reverse SWAR mismatch: seed={SWAR_SEED:#018x}, case={case}, prefix={prefix}, len={len}, delimiter={delimiter:#04x}, haystack={haystack:?}"
+                        );
                         comparisons += 1;
                     }
                 }
@@ -1067,24 +1072,21 @@ pub(crate) fn find_pattern_in_slice(haystack: &[u8], pattern: &[u8]) -> Option<u
 
 /// Search `haystack` from right to left for the last occurrence of `pattern`.
 ///
-/// Uses reverse first-byte scanning (`rposition`) followed by [`starts_with`]
-/// verification. Overlap-safe, zero-dependency, no `unsafe`.
+/// Uses reverse first-byte SWAR scanning ([`rfind_byte_swar`]) followed by
+/// [`starts_with`] verification. Overlap-safe, zero-dependency, no `unsafe`.
 pub(crate) fn rfind_pattern_in_slice(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
     let plen = pattern.len();
     if plen == 0 || haystack.len() < plen {
         return None;
     }
     if plen == 1 {
-        let target = pattern[0];
-        return haystack.iter().rposition(|&b| b == target);
+        return rfind_byte_swar(haystack, pattern[0]);
     }
 
     let first_byte = pattern[0];
     let mut search_end = haystack.len() - plen;
     loop {
-        let pos = haystack[..=search_end]
-            .iter()
-            .rposition(|&b| b == first_byte)?;
+        let pos = rfind_byte_swar(&haystack[..=search_end], first_byte)?;
         if haystack[pos..].starts_with(pattern) {
             return Some(pos);
         }
@@ -1400,6 +1402,64 @@ pub(crate) fn find_byte_swar(haystack: &[u8], delimiter: u8) -> Option<usize> {
             return Some(i);
         }
         i += 1;
+    }
+
+    None
+}
+
+/// Safe reverse SWAR (SIMD Within A Register) byte search.
+///
+/// Scans `haystack` from right to left for the last occurrence of
+/// `delimiter`. Processes 8 bytes per iteration using word-at-a-time
+/// bit manipulation, with a scalar suffix to reach 8-byte alignment and
+/// a scalar head for the final <8 bytes.
+///
+/// No unsafe. No dependencies. MSRV 1.77.
+pub(crate) fn rfind_byte_swar(haystack: &[u8], delimiter: u8) -> Option<usize> {
+    let len = haystack.len();
+    if len == 0 {
+        return None;
+    }
+
+    let pattern = (delimiter as u64).wrapping_mul(0x0101010101010101u64);
+    let lo = 0x0101010101010101u64;
+    let hi = 0x8080808080808080u64;
+
+    let mut end = len;
+
+    // Phase 1: scalar suffix to reach an 8-byte aligned end pointer
+    let end_ptr = (haystack.as_ptr() as usize).wrapping_add(end);
+    let align = end_ptr % 8;
+    if align != 0 {
+        let suffix_start = end.saturating_sub(align);
+        while end > suffix_start {
+            end -= 1;
+            if haystack[end] == delimiter {
+                return Some(end);
+            }
+        }
+    }
+
+    // Phase 2: SWAR main loop (8-byte reads, right to left)
+    while end >= 8 {
+        let start = end - 8;
+        let chunk: [u8; 8] = haystack[start..end].try_into().unwrap();
+        let word = u64::from_le_bytes(chunk);
+        let xored = word ^ pattern;
+
+        let has_zero = xored.wrapping_sub(lo) & !xored & hi;
+        if has_zero != 0 {
+            return Some(start + 7 - (has_zero.leading_zeros() / 8) as usize);
+        }
+        end = start;
+    }
+
+    // Phase 3: scalar head (< 8 bytes)
+    while end > 0 {
+        end -= 1;
+        if haystack[end] == delimiter {
+            return Some(end);
+        }
     }
 
     None
