@@ -72,9 +72,10 @@ function decodeRangesFromFd(fd, ranges) {
 }
 
 function planTailRangesWithBinary(binPath, filePath, { maxRecords, maxBytes, source }) {
-  const args = ['tail', filePath, '--source', source];
+  const args = ['tail', '--source', source];
   if (maxRecords !== null) args.push('--records', String(maxRecords));
   if (maxBytes !== null) args.push('--max-bytes', String(maxBytes));
+  args.push('--', filePath);
 
   const stdout = execFileSync(binPath, args, {
     encoding: 'utf8',
