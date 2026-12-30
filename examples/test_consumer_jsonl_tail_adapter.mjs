@@ -132,3 +132,30 @@ test('native and fallback return the expected tail of a generated JSONL ledger',
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('leading-dash filename works natively via -- end-of-options without fallback', () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'mmap-consumer-dash-'));
+  const prevCwd = process.cwd();
+  try {
+    const dashName = '-leading-dash-ledger.jsonl';
+    const fullPath = path.join(tmp, dashName);
+    writeFileSync(
+      fullPath,
+      '{"seq":1,"tag":"a"}\n{"seq":2,"tag":"b"}\n{"seq":3,"tag":"c"}\n',
+      'utf8',
+    );
+    process.chdir(tmp);
+    const native = sliceJsonlTailWithMmapChunker(dashName, { maxRecords: 2, maxBytes: 4096 });
+    const fallback = sliceJsonlTailFallback(dashName, { maxRecords: 2, maxBytes: 4096 });
+    assert.equal(native.engine, 'mmap-chunker');
+    assert.equal(native.fallbackReason, null);
+    assert.deepEqual(native.records, fallback.records);
+    assert.deepEqual(
+      native.records.map((r) => r.data.seq),
+      [2, 3],
+    );
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

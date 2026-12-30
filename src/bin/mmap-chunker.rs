@@ -31,13 +31,13 @@ Options:
   --delimiter-byte B
                 Record delimiter byte in decimal (0..255). Defaults to 10
                 (LF/newline). Raw byte framing only; no CSV/JSON quoting semantics.
-                Mutually exclusive with --delimiter-hex. Only valid for `partition`
-                and `partition-files`.
+                Mutually exclusive with --delimiter-hex. Valid for `partition`,
+                `partition-files`, and `tail`.
   --delimiter-hex HEX
                 Record delimiter bytes as an even-length hex string, e.g.
                 0d0a for CRLF. Mutually exclusive with --delimiter-byte.
-                Valid for `partition` and `partition-files`.
-  --source MODE Byte source backend for `partition` and `partition-files`:
+                Valid for `partition`, `partition-files`, and `tail`.
+  --source MODE Byte source backend for `partition`, `partition-files`, and `tail`:
                 mmap (default, full-file mapping), windowed (bounded
                 moving-window mapping), or pread (positional reads, no
                 mapping). All backends emit identical ranges; the mode only
@@ -57,6 +57,8 @@ Options:
                 EOF (`tail` only; never emits a torn record).
   --summary     Emit one contiguous tail window row (`tail` only):
                 0<TAB>start<TAB>end_exclusive<TAB>length<TAB>records.
+  --            End of options; treat all following arguments as FILE paths
+                (allows filenames starting with `-`).
 
 Output:
   partition:       index<TAB>start<TAB>end_exclusive<TAB>length
@@ -64,8 +66,8 @@ Output:
   tail:            index<TAB>start<TAB>end_exclusive<TAB>length (or 1 summary row with --summary)
 
 The delimiter is raw byte framing only; no CSV/JSON quoting semantics.
-`partition` and `partition-files` accept either `--delimiter-byte` for one
-byte or `--delimiter-hex` for a multi-byte pattern (e.g. 0d0a for CRLF).
+`partition`, `partition-files`, and `tail` accept either `--delimiter-byte` for
+one byte or `--delimiter-hex` for a multi-byte pattern (e.g. 0d0a for CRLF).
 Offsets are bytes; starts are inclusive and ends are exclusive. The input file
 must remain immutable while it is mapped. The actual number of ranges can be
 lower than N when records span multiple ideal partition positions.
@@ -122,9 +124,25 @@ fn run_partition(arguments: &[OsString]) -> Result<(), String> {
     let mut source = SourceMode::Mmap;
     let mut source_seen = false;
     let mut window = None;
+    let mut end_of_options = false;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
+        if !end_of_options && argument == "--" {
+            end_of_options = true;
+            index += 1;
+            continue;
+        }
+        if end_of_options {
+            if file.replace(PathBuf::from(argument)).is_some() {
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    argument.to_string_lossy()
+                ));
+            }
+            index += 1;
+            continue;
+        }
         if argument == "--parts" {
             if parts.is_some() {
                 return Err("duplicate option `--parts`".to_owned());
@@ -256,10 +274,26 @@ fn run_tail(arguments: &[OsString]) -> Result<(), String> {
     let mut source_seen = false;
     let mut window = None;
     let mut summary = false;
+    let mut end_of_options = false;
     let mut index = 0;
 
     while index < arguments.len() {
         let argument = &arguments[index];
+        if !end_of_options && argument == "--" {
+            end_of_options = true;
+            index += 1;
+            continue;
+        }
+        if end_of_options {
+            if file.replace(PathBuf::from(argument)).is_some() {
+                return Err(format!(
+                    "unexpected argument `{}`",
+                    argument.to_string_lossy()
+                ));
+            }
+            index += 1;
+            continue;
+        }
         if argument == "--records" {
             if max_records.is_some() {
                 return Err("duplicate option `--records`".to_owned());
@@ -395,9 +429,20 @@ fn run_partition_files(arguments: &[OsString]) -> Result<(), String> {
     let mut source = SourceMode::Mmap;
     let mut source_seen = false;
     let mut window = None;
+    let mut end_of_options = false;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
+        if !end_of_options && argument == "--" {
+            end_of_options = true;
+            index += 1;
+            continue;
+        }
+        if end_of_options {
+            files.push(PathBuf::from(argument));
+            index += 1;
+            continue;
+        }
         if argument == "--parts" {
             if parts.is_some() {
                 return Err("duplicate option `--parts`".to_owned());

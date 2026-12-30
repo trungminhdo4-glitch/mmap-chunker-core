@@ -347,3 +347,97 @@ fn tail_probe_cache_finds_delimiters_straddling_window_edges() {
         assert_buffered_tail_parity(&data[..data.len() - 1], delim);
     }
 }
+
+#[test]
+fn cli_end_of_options_accepts_leading_dash_filenames_across_subcommands() {
+    let dir = fixture_dir("end_of_options");
+    fs::create_dir_all(&dir).unwrap();
+    let dash_name = "-leading-dash.jsonl";
+    let flag_like_name = "--summary";
+    fs::write(dir.join(dash_name), b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n").unwrap();
+    fs::write(dir.join(flag_like_name), b"{\"b\":4}\n{\"b\":5}\n").unwrap();
+
+    // 1. tail with `--` before a filename that looks like a flag (`--summary`)
+    let tail_out = Command::new(binary())
+        .current_dir(&dir)
+        .args(["tail", "--records", "2", "--", flag_like_name])
+        .output()
+        .unwrap();
+    assert!(
+        tail_out.status.success(),
+        "tail -- failed: {}",
+        String::from_utf8_lossy(&tail_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tail_out.stdout),
+        "0\t0\t8\t8\n1\t8\t16\t8\n"
+    );
+
+    // 2. tail rejects extra positional argument after `--`
+    let tail_extra = Command::new(binary())
+        .current_dir(&dir)
+        .args(["tail", "--records", "2", "--", dash_name, flag_like_name])
+        .output()
+        .unwrap();
+    assert!(!tail_extra.status.success());
+    assert!(String::from_utf8_lossy(&tail_extra.stderr).contains("unexpected argument"));
+
+    // 3. partition with `--` before leading-dash filename
+    let part_out = Command::new(binary())
+        .current_dir(&dir)
+        .args(["partition", "--parts", "2", "--", dash_name])
+        .output()
+        .unwrap();
+    assert!(
+        part_out.status.success(),
+        "partition -- failed: {}",
+        String::from_utf8_lossy(&part_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&part_out.stdout),
+        "0\t0\t16\t16\n1\t16\t24\t8\n"
+    );
+
+    // 4. partition rejects extra positional argument after `--`
+    let part_extra = Command::new(binary())
+        .current_dir(&dir)
+        .args(["partition", "--parts", "2", "--", dash_name, flag_like_name])
+        .output()
+        .unwrap();
+    assert!(!part_extra.status.success());
+    assert!(String::from_utf8_lossy(&part_extra.stderr).contains("unexpected argument"));
+
+    // 5. partition-files with `--` accepts multiple leading-dash filenames
+    let pf_out = Command::new(binary())
+        .current_dir(&dir)
+        .args([
+            "partition-files",
+            "--parts",
+            "2",
+            "--",
+            dash_name,
+            flag_like_name,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pf_out.status.success(),
+        "partition-files -- failed: {}",
+        String::from_utf8_lossy(&pf_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&pf_out.stdout),
+        "0\t0\t0\t24\t24\n1\t1\t0\t16\t16\n"
+    );
+
+    // 6. Without `--`, leading-dash filename is still rejected as unexpected option
+    let no_sep = Command::new(binary())
+        .current_dir(&dir)
+        .args(["tail", "--records", "1", dash_name])
+        .output()
+        .unwrap();
+    assert!(!no_sep.status.success());
+    assert!(String::from_utf8_lossy(&no_sep.stderr).contains("unexpected option"));
+
+    let _ = fs::remove_dir_all(dir);
+}

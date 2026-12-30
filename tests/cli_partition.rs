@@ -791,7 +791,8 @@ fn help_and_version_are_available() {
     assert!(help_text.contains("0..255"));
     assert!(help_text.contains("Raw byte framing only"));
     assert!(help_text.contains("Mutually exclusive with --delimiter-hex"));
-    assert!(help_text.contains("Valid for `partition` and `partition-files`"));
+    assert!(help_text.contains("Valid for `partition`, `partition-files`, and `tail`"));
+    assert!(help_text.contains("End of options; treat all following arguments as FILE paths"));
     assert!(help_text.contains("--worker K"));
     assert!(help_text.contains("no actual partition K exists"));
     assert!(help_text.contains("--source MODE"));
